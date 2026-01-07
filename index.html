@@ -1,0 +1,514 @@
+//credit BY LIXX🔥
+//TAMBAHKAN FILE JSON
+//scripts.json
+//save_files.json
+//orders.json
+// ===== START REPLACEMENT: buyscript module =====
+
+// SELLER / OWNER IDs (comma separated) -> numbers
+const SELLER_IDS = (process.env.SELLER_IDS || "5052601400")
+  .split(",")
+  .map(s => s.trim())
+  .filter(Boolean)
+  .map(Number);
+
+// ====== FILES & DIR ======
+const DATA_DIR = path.resolve(__dirname, "buyscript_data");
+if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR);
+
+const SAVED_FILES = path.join(DATA_DIR, "saved_files.json"); // { scriptKey: [ { file_id, file_type, saved_by, at } ] }
+const ORDERS_FILE = path.join(DATA_DIR, "orders.json");       // { orderId: {...} } OR legacy { buyerId: {...} }
+const SCRIPTS_FILE = path.join(DATA_DIR, "scripts.json");     // script meta (names, price lists)
+
+// ====== HELPERS: load/save JSON (robust) ======
+function loadJSON(file, fallback = {}) {
+  try {
+    if (!fs.existsSync(file)) {
+      fs.writeFileSync(file, JSON.stringify(fallback, null, 2));
+      return fallback;
+    }
+    const raw = fs.readFileSync(file, "utf8").trim();
+    if (!raw) return fallback;
+    return JSON.parse(raw);
+  } catch (e) {
+    console.error("loadJSON error", file, e);
+    return fallback;
+  }
+}
+function saveJSON(file, data) {
+  try {
+    fs.writeFileSync(file, JSON.stringify(data, null, 2));
+  } catch (e) {
+    console.error("saveJSON error", file, e);
+  }
+}
+
+// initialize storages
+let savedFiles = loadJSON(SAVED_FILES, {});
+let orders = loadJSON(ORDERS_FILE, {});      // main orders map: orderId -> order
+let scripts = loadJSON(SCRIPTS_FILE, {
+  "tredict": {
+    title: "TREDICT",
+    tiers: {
+      "60k_3xup": { label: "60K 3XUP", price: "60K" },
+      "100k_permanen": { label: "100K PERMANEN", price: "100K" },
+      "120k_reseller": { label: "120K reseller", price: "120K" },
+      "160k_pt": { label: "160K PARTNER", price: "160K" },
+      "180k_mod": { label: "180K MOD", price: "180K" },
+      "200k_ceo": { label: "200K CEO", price: "200K" },
+      "250k_owner": { label: "250K OWNER", price: "250K" }
+    }
+  },
+  "ovalium": {
+    title: "OVALIUM GHOST",
+    tiers: {
+      "no_up_20k": { label: "NO UP - 20K", price: "20K" },
+      "freeup_35k": { label: "FREE UP PERMANEN - 35K", price: "35K" },
+      "reseller_60k": { label: "RESELLER ACCESS - 60K", price: "60K" },
+      "partner_90k": { label: "PARTNER ACCESS - 90K", price: "90K" },
+      "mod_120k": { label: "MODERATOR - 120K", price: "120K" },
+      "ceo_150k": { label: "CEO - 150K", price: "150K" },
+      "owner_180k": { label: "OWNER - 180K", price: "180K" }
+    }
+  },
+  "darksilent": {
+    title: "DARK SILENT",
+    tiers: {
+      "no_up_20k": { label: "NO UP - 20K", price: "20K" },
+      "freeup_35k": { label: "FREE UP - 35K", price: "35K" },
+      "reseller_40k": { label: "RESELLER - 40K", price: "40K" },
+      "partner_50k": { label: "PARTNER - 50K", price: "50K" },
+      "owner_60k": { label: "OWNER - 60K", price: "60K" },
+      "ceo_100k": { label: "CEO - 100K", price: "100K" }
+    }
+  }
+});
+
+// persist defaults (will not overwrite existing files content)
+saveJSON(SCRIPTS_FILE, scripts);
+saveJSON(SAVED_FILES, savedFiles);
+saveJSON(ORDERS_FILE, orders);
+
+// util
+function genOrderId() {
+  return `order_${Date.now()}_${Math.floor(Math.random() * 9000 + 1000)}`;
+}
+function isOwner(id) {
+  return Number(id) === OWNER_ID || SELLER_IDS.includes(Number(id));
+}
+
+// Compatibility helper: find orders by buyer id (supports legacy manual orders keyed by buyerId)
+function findOrdersByBuyer(buyerId) {
+  const numericBuyer = Number(buyerId);
+  // if orders object looks like legacy keyed by buyerId (value has script/status etc)
+  // detect if any top-level key equals buyerId and value has 'script'
+  if (orders[ String(buyerId) ] && orders[ String(buyerId) ].script) {
+    // legacy single entry -> convert into modern orderId map for safety
+    const legacy = orders[String(buyerId)];
+    // convert to new orderId
+    const newId = genOrderId();
+    orders = {}; // remove legacy mapping
+    orders[newId] = {
+      id: newId,
+      buyer: { id: numericBuyer, username: legacy.username || legacy.buyer || numericBuyer },
+      script: legacy.script,
+      tier: legacy.tier || Object.keys(scripts[legacy.script]?.tiers || {})[0] || null,
+      method: legacy.metode || legacy.method || null,
+      status: legacy.status || "waiting_payment",
+      created_at: Date.now()
+    };
+    saveJSON(ORDERS_FILE, orders);
+  }
+
+  // collect all orders with matching buyer id
+  return Object.values(orders).filter(o => Number(o.buyer?.id) === numericBuyer);
+}
+
+// ====== /buyscript command ======
+bot.command("buyscript", async (ctx) => {
+  const user = ctx.from;
+  const uname = user.username ? `@${user.username}` : (user.first_name || user.id);
+  // message with buttons for each script
+  const buttons = Object.keys(scripts).map(key => {
+    return [ Markup.button.callback(scripts[key].title, `bs_select_${key}`) ];
+  });
+
+  await ctx.reply(
+    `Widih Mau buy apa bg/kk ${uname}\nPilih di bawah ya:`,
+    Markup.inlineKeyboard(buttons)
+  );
+});
+
+// central callback handler for buyscript flows (keeps other callback flows safe)
+bot.on("callback_query", async (ctx) => {
+  try {
+    const data = String(ctx.callbackQuery?.data || "");
+    if (!data) return ctx.answerCbQuery(); // ignore if no data
+
+    // ----- script selection
+    if (data.startsWith("bs_select_")) {
+      const key = data.replace("bs_select_", "");
+      const script = scripts[key];
+      if (!script) return ctx.answerCbQuery("Script tidak ditemukan");
+
+      const tierButtons = Object.keys(script.tiers).map(tk => {
+        return [ Markup.button.callback(script.tiers[tk].label, `bs_tier_${key}__${tk}`) ];
+      });
+      tierButtons.push([ Markup.button.callback("❎ Batal", `bs_cancel`) ]);
+
+      await ctx.answerCbQuery();
+      return ctx.editMessageText(
+        `List harga untuk *${script.title}*:\n\n${Object.keys(script.tiers).map(k => `• ${script.tiers[k].label}`).join("\n")}\n\nPilih tier:`,
+        { parse_mode: "Markdown", reply_markup: Markup.inlineKeyboard(tierButtons).reply_markup }
+      );
+    }
+
+    // ----- tier chosen
+    if (data.startsWith("bs_tier_")) {
+      const payload = data.replace("bs_tier_", "");
+      const [scriptKey, tierKey] = payload.split("__");
+      const script = scripts[scriptKey];
+      if (!script || !script.tiers[tierKey]) return ctx.answerCbQuery("Data tier tidak valid");
+
+      const tier = script.tiers[tierKey];
+      const kb = Markup.inlineKeyboard([
+        [ Markup.button.callback("✅ BUY", `bs_confirm_${scriptKey}__${tierKey}`) ],
+        [ Markup.button.callback("❎ CANCEL", `bs_cancel`) ]
+      ]);
+
+      await ctx.answerCbQuery();
+      return ctx.editMessageText(
+        `Kamu pilih *${script.title}* — *${tier.label}*\nHarga: *${tier.price}*\n\nTekan ✅ untuk lanjut ke pembayaran.`,
+        { parse_mode: "Markdown", reply_markup: kb.reply_markup }
+      );
+    }
+
+    // ----- cancel flow
+    if (data === "bs_cancel") {
+      await ctx.answerCbQuery("Batal");
+      try { await ctx.deleteMessage(); } catch (e) { /* ignore */ }
+      return;
+    }
+
+    // ----- confirm -> payment methods
+    if (data.startsWith("bs_confirm_")) {
+      const payload = data.replace("bs_confirm_", "");
+      const [scriptKey, tierKey] = payload.split("__");
+      const script = scripts[scriptKey];
+      const tier = script?.tiers?.[tierKey];
+      if (!script || !tier) return ctx.answerCbQuery("Data tidak valid");
+
+      await ctx.answerCbQuery();
+      const kb = Markup.inlineKeyboard([
+        [ Markup.button.callback("DANA", `pay_${scriptKey}__${tierKey}__DANA`) ],
+        [ Markup.button.callback("GOPAY", `pay_${scriptKey}__${tierKey}__GOPAY`) ],
+        [ Markup.button.callback("QRIS", `pay_${scriptKey}__${tierKey}__QRIS`) ],
+        [ Markup.button.callback("❎ CANCEL", "bs_cancel") ]
+      ]);
+
+      return ctx.editMessageText(
+        `Metode pembayaran untuk *${script.title} — ${tier.label}*\nPilih metode pembayaran:`,
+        { parse_mode: "Markdown", reply_markup: kb.reply_markup }
+      );
+    }
+
+    // ----- payment method chosen -> create order
+    if (data.startsWith("pay_")) {
+      const payload = data.replace("pay_", "");
+      const [scriptKey, tierKey, method] = payload.split("__");
+      const script = scripts[scriptKey];
+      const tier = script?.tiers?.[tierKey];
+      if (!script || !tier) return ctx.answerCbQuery("Data tidak valid");
+
+      await ctx.answerCbQuery();
+
+      const orderId = genOrderId();
+      const order = {
+        id: orderId,
+        buyer: { id: ctx.from.id, username: ctx.from.username || ctx.from.first_name || ctx.from.id },
+        script: scriptKey,
+        tier: tierKey,
+        method: method,
+        status: "waiting_payment",
+        created_at: Date.now(),
+        instruction_message: null
+      };
+
+      orders[orderId] = order;
+      saveJSON(ORDERS_FILE, orders);
+
+      if (method === "DANA" || method === "GOPAY") {
+        const number = "082275284962";
+        // edit message to show instructions
+        await ctx.editMessageText(
+          `Silakan transfer sesuai instruksi\nMetode: *${method}*\nNomor: *${number}*\n\n*WAJIB*: Kirim screenshot / bukti transfer di chat ini sebagai balasan ke pesan ini.\nKirim sekarang sebagai balasan.`,
+          { parse_mode: "Markdown" }
+        );
+        // store message id where instruction shown (if present)
+        try {
+          orders[orderId].instruction_message = ctx.callbackQuery.message?.message_id || null;
+          saveJSON(ORDERS_FILE, orders);
+        } catch(e){}
+        return;
+      }
+
+      if (method === "QRIS") {
+        const qrisUrl = "https://files.catbox.moe/8j0akx.jpg";
+        await ctx.editMessageText(`Silakan scan QRIS ini lalu kirim screenshot sebagai bukti transfer:`);
+        await ctx.replyWithPhoto({ url: qrisUrl }, { caption: `QRIS — ${script.title} ${tier.label}` });
+        orders[orderId].instruction_message = null;
+        saveJSON(ORDERS_FILE, orders);
+        return;
+      }
+
+      return;
+    }
+
+    // ----- seller accept/reject (callback format order_accept_accept_<orderId> etc)
+    if (data.startsWith("order_accept_") || data.startsWith("order_reject_") || data.startsWith("order_accept_accept_") || data.startsWith("order_accept_reject_")) {
+      // support both variants: order_accept_accept_<id> OR order_accept_<action>_<id>
+      let action = null;
+      let orderId = null;
+
+      if (data.startsWith("order_accept_")) {
+  const orderId = data.replace("order_accept_", "");
+  const order = orders[orderId];
+  if (!order) return ctx.answerCbQuery("Order tidak ditemukan");
+
+  if (!isOwner(ctx.from.id)) return ctx.answerCbQuery("Kamu bukan seller/admin");
+
+  order.status = "accepted";
+  order.seller = ctx.from.id;
+  saveJSON(ORDERS_FILE, orders);
+
+  const buyer = order.buyer.id;
+  const scriptKey = order.script;
+  const files = savedFiles[scriptKey] || [];
+
+  if (!files.length) {
+    await ctx.reply("⚠️ Tidak ada file tersimpan untuk script ini.");
+    await bot.telegram.sendMessage(buyer, "File belum tersedia, tunggu ya.");
+  } else {
+    for (const f of files) {
+      try {
+        if (f.file_type === "photo") {
+          await bot.telegram.sendPhoto(buyer, f.file_id);
+        } else {
+          await bot.telegram.sendDocument(buyer, f.file_id);
+        }
+      } catch (e) {}
+    }
+    await bot.telegram.sendMessage(buyer, "✅ Pembayaran diterima! File sudah dikirim.");
+  }
+
+  await ctx.answerCbQuery("Order diterima!");
+  return;
+}
+
+if (data.startsWith("order_reject_")) {
+  const orderId = data.replace("order_reject_", "");
+  const order = orders[orderId];
+  if (!order) return ctx.answerCbQuery("Order tidak ditemukan");
+
+  if (!isOwner(ctx.from.id)) return ctx.answerCbQuery("Kamu bukan seller/admin");
+
+  order.status = "rejected";
+  order.seller = ctx.from.id;
+  saveJSON(ORDERS_FILE, orders);
+
+  await bot.telegram.sendMessage(order.buyer.id, "❌ Bukti pembayaran kamu ditolak seller.");
+  await ctx.answerCbQuery("Order ditolak");
+  return;
+}
+    }
+
+    // else: do not interfere with other callback flows (menu_akses etc)
+    return ctx.answerCbQuery();
+
+  } catch (err) {
+    console.error("callback_query error:", err);
+    try { await ctx.answerCbQuery("Terjadi error"); } catch {}
+  }
+});
+
+// ====== PHOTO / DOCUMENT handler: payment proof ======
+bot.on(["photo", "document"], async (ctx) => {
+  try {
+    const userId = ctx.from.id;
+
+    // attempt to find any waiting_payment order(s) for this buyer (robust)
+    let userOrders = findOrdersByBuyer(userId).filter(o => o.status === "waiting_payment");
+
+    // also support modern orders map search if findOrdersByBuyer returned nothing
+    if (!userOrders.length) {
+      userOrders = Object.values(orders).filter(o => Number(o.buyer?.id) === Number(userId) && o.status === "waiting_payment");
+    }
+    if (!userOrders.length) return; // nothing pending
+
+    // choose latest
+    const order = userOrders.sort((a,b) => b.created_at - a.created_at)[0];
+    if (!order) return;
+
+    // store file_id
+    let file_id = null;
+    let ftype = "photo";
+    if (ctx.message.photo) {
+      file_id = ctx.message.photo[ctx.message.photo.length -1].file_id;
+      ftype = "photo";
+    } else if (ctx.message.document) {
+      file_id = ctx.message.document.file_id;
+      ftype = "document";
+    }
+
+    order.proof = { file_id, file_type: ftype, from: userId, at: Date.now() };
+    order.status = "waiting_review";
+    saveJSON(ORDERS_FILE, orders);
+
+    // forward proof to all sellers
+    for (let sellerId of SELLER_IDS) {
+      try {
+        if (ftype === "photo") {
+          await bot.telegram.sendPhoto(sellerId, file_id, {
+            caption: `🔔 New order review: ${order.id}\nScript: ${scripts[order.script].title}\nTier: ${scripts[order.script].tiers[order.tier].label}\nBuyer: ${order.buyer.username} (${order.buyer.id})`,
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: "✅ Terima", callback_data: `order_accept_${order.id}` },
+                  { text: "❎ Tolak", callback_data: `order_reject_${order.id}` }
+                ]
+              ]
+            }
+          });
+        } else {
+          await bot.telegram.sendDocument(sellerId, file_id, {
+            caption: `🔔 New order review: ${order.id}\nScript: ${scripts[order.script].title}\nTier: ${scripts[order.script].tiers[order.tier].label}\nBuyer: ${order.buyer.username} (${order.buyer.id})`,
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: "✅ Terima", callback_data: `order_accept_${order.id}` },
+                  { text: "❎ Tolak", callback_data: `order_reject_${order.id}` }
+                ]
+              ]
+            }
+          });
+        }
+      } catch (e) {
+        console.log("gagal kirim proof ke seller", sellerId, e);
+      }
+    }
+
+    await ctx.reply("✅ Bukti pembayaran diterima. Tunggu seller melakukan verifikasi (cek private message).");
+  } catch (e) {
+    console.error("photo/document handler error", e);
+  }
+});
+
+// ====== /save command: owner replies to file and saves it under a script key ======
+bot.command("save", async (ctx) => {
+  try {
+    const sender = ctx.from.id;
+    if (!isOwner(sender)) return ctx.reply("❌ Hanya owner/seller yang bisa menyimpan file.");
+
+    const arg = ctx.message.text.split(" ").slice(1).join("").trim().toLowerCase();
+    if (!arg) return ctx.reply("Gunakan: /save <scriptKey> (reply ke file)");
+    const scriptKey = arg;
+
+    const reply = ctx.message.reply_to_message;
+    if (!reply) return ctx.reply("❌ Reply ke pesan yang berisi file/photo untuk disimpan.");
+
+    let file_id = null;
+    let ftype = "document";
+    if (reply.photo) {
+      file_id = reply.photo[reply.photo.length - 1].file_id;
+      ftype = "photo";
+    } else if (reply.document) {
+      file_id = reply.document.file_id;
+      ftype = "document";
+    } else {
+      return ctx.reply("❌ File tidak ditemukan di reply. Reply ke photo atau document.");
+    }
+
+    if (!savedFiles[scriptKey]) savedFiles[scriptKey] = [];
+    savedFiles[scriptKey].push({ file_id, file_type: ftype, saved_by: sender, at: Date.now() });
+    saveJSON(SAVED_FILES, savedFiles);
+
+    return ctx.reply(`✅ File disimpan untuk script: ${scriptKey}`);
+  } catch (e) {
+    console.error("/save error", e);
+    ctx.reply("❌ Terjadi error saat menyimpan file.");
+  }
+});
+
+// ====== /hapus command ======
+bot.command("hapus", async (ctx) => {
+  try {
+    const sender = ctx.from.id;
+    if (!isOwner(sender)) return ctx.reply("❌ Hanya owner/seller yang bisa menghapus file.");
+
+    const args = ctx.message.text.split(" ").slice(1);
+    if (!args[0]) return ctx.reply("Gunakan: /hapus <scriptKey> [index]\nContoh: /hapus tredict 0");
+
+    const scriptKey = args[0].toLowerCase();
+    if (!savedFiles[scriptKey] || savedFiles[scriptKey].length === 0) {
+      return ctx.reply("❌ Tidak ada file tersimpan untuk script itu.");
+    }
+
+    if (!args[1]) {
+      delete savedFiles[scriptKey];
+      saveJSON(SAVED_FILES, savedFiles);
+      return ctx.reply(`✅ Semua file untuk ${scriptKey} dihapus.`);
+    } else {
+      const idx = parseInt(args[1]);
+      if (isNaN(idx) || idx < 0 || idx >= savedFiles[scriptKey].length) return ctx.reply("Index tidak valid.");
+      savedFiles[scriptKey].splice(idx, 1);
+      if (savedFiles[scriptKey].length === 0) delete savedFiles[scriptKey];
+      saveJSON(SAVED_FILES, savedFiles);
+      return ctx.reply(`✅ File index ${idx} untuk ${scriptKey} dihapus.`);
+    }
+  } catch (e) {
+    console.error("/hapus error", e);
+    ctx.reply("❌ Terjadi error saat menghapus file.");
+  }
+});
+
+// ====== /listfiles (admin) ======
+bot.command("listfiles", async (ctx) => {
+  try {
+    if (!isOwner(ctx.from.id)) return ctx.reply("❌ Hanya owner/seller.");
+    const keys = Object.keys(savedFiles);
+    if (!keys.length) return ctx.reply("📭 Tidak ada file tersimpan.");
+    let teks = "📦 Saved files:\n\n";
+    for (let k of keys) {
+      teks += `• ${k} — ${savedFiles[k].length} file\n`;
+      savedFiles[k].forEach((f,i) => {
+        teks += `   - [${i}] type:${f.file_type}\n`;
+      });
+    }
+    ctx.reply(teks);
+  } catch (e) {
+    console.error("/listfiles", e);
+    ctx.reply("Error");
+  }
+});
+
+// ====== /listorders (admin debug) ======
+bot.command("listorders", async (ctx) => {
+  try {
+    if (!isOwner(ctx.from.id)) return ctx.reply("❌ Hanya owner/seller.");
+    const arr = Object.values(orders);
+    if (!arr.length) return ctx.reply("📭 Tidak ada order.");
+    let teks = "📜 Orders:\n\n";
+    for (let o of arr) {
+      teks += `• ${o.id} — script:${o.script} tier:${o.tier} buyer:${o.buyer.username || o.buyer.id} status:${o.status}\n`;
+    }
+    ctx.reply(teks);
+  } catch (e) {
+    console.error("/listorders", e);
+    ctx.reply("Error");
+  }
+});
+
+// buyscript help
+bot.command("buyscript_help", (ctx) => {
+  ctx.reply("Cara pakai:\n/buyscript -> pilih script -> pilih tier -> confirm -> pilih pembayaran -> kirim bukti (foto)\nOwner: /save <scriptKey> (reply ke file) untuk menyimpan file produk\nOwner: /hapus <scriptKey> [index] untuk hapus saved file\nAdmin: /listorders untuk lihat orders");
+});
